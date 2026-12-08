@@ -7,13 +7,12 @@ confusion matrix.
 
 from __future__ import annotations
 
-import os
+import argparse
+from pathlib import Path
 from typing import Any, Dict, Optional
 
 import numpy as np
-import pandas as pd
 import tensorflow as tf
-import tensorflow_hub as hub
 from sklearn.metrics import (
     accuracy_score,
     classification_report,
@@ -23,110 +22,13 @@ from sklearn.metrics import (
     precision_score,
     recall_score,
 )
-from sklearn.model_selection import train_test_split
+from classifier import LABELS_PATH, MODEL_PATH, ROOT, load_trained_model, read_breed_labels
+from training_data import DATA_DIR, create_data_batches, load_split
 
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DATA_DIR = os.path.join(BASE_DIR, "dog-breed-identification")
-LABELS_CSV = os.path.join(DATA_DIR, "labels.csv")
-TRAIN_DIR = os.path.join(DATA_DIR, "train")
-MODEL_PATH = os.path.join(BASE_DIR, "dog_breed_model.keras")
-IMG_SIZE = 224
-BATCH_SIZE = 32
-NUM_IMAGES = None
-
-
-def load_labels(labels_csv_path: str = LABELS_CSV) -> pd.DataFrame:
-    """Load the Kaggle dog breed labels CSV."""
-
-    return pd.read_csv(labels_csv_path)
-
-
-def build_filenames(labels_csv: pd.DataFrame) -> list[str]:
-    """Convert image ids into filepaths inside the train directory."""
-
-    return [os.path.join(TRAIN_DIR, f"{fname}.jpg") for fname in labels_csv["id"]]
-
-
-def build_labels(labels_csv: pd.DataFrame) -> tuple[np.ndarray, np.ndarray]:
-    """Return the breed names and one-hot encoded labels."""
-
-    labels = np.array(labels_csv["breed"])
-    unique_breeds = np.unique(labels)
-    boolean_labels = np.array([label == unique_breeds for label in labels])
-    return unique_breeds, boolean_labels
-
-
-def process_image(image_path: tf.Tensor, img_size: int = IMG_SIZE) -> tf.Tensor:
-    """Read, decode, resize, and normalize a single image."""
-
-    image = tf.io.read_file(image_path)
-    image = tf.image.decode_jpeg(image, channels=3)
-    image = tf.image.convert_image_dtype(image, tf.float32)
-    image = tf.image.resize(image, size=[img_size, img_size])
-    return image
-
-
-def create_data_batches(
-    X: list[str],
-    Y=None,
-    batch_size: int = BATCH_SIZE,
-    valid_data: bool = False,
-    test_data: bool = False,
-):
-    """Create TensorFlow dataset batches for prediction/evaluation."""
-
-    X_tensor = tf.constant(X)
-
-    if test_data:
-        data = tf.data.Dataset.from_tensor_slices(X_tensor)
-        return data.map(process_image).batch(batch_size)
-
-    if valid_data:
-        data = tf.data.Dataset.from_tensor_slices((X_tensor, tf.constant(Y)))
-
-        def get_image_label(image_path: tf.Tensor, label: tf.Tensor):
-            return process_image(image_path), label
-
-        return data.map(get_image_label).batch(batch_size)
-
-    data = tf.data.Dataset.from_tensor_slices((X_tensor, tf.constant(Y)))
-    data = data.shuffle(buffer_size=len(X))
-
-    def get_image_label(image_path: tf.Tensor, label: tf.Tensor):
-        return process_image(image_path), label
-
-    return data.map(get_image_label).batch(batch_size)
-
-
-def load_keras_model(model_path: str = MODEL_PATH) -> tf.keras.Model:
-    """Load the saved Keras model that was trained with TensorFlow Hub."""
-
-    return tf.keras.models.load_model(model_path, custom_objects={"KerasLayer": hub.KerasLayer})
-
-
-def prepare_validation_dataset(num_images: Optional[int] = NUM_IMAGES) -> tuple[tf.data.Dataset, np.ndarray]:
-    """Build the validation dataset used for model evaluation."""
-
-    labels_csv = load_labels()
-    filenames = build_filenames(labels_csv)
-    unique_breeds, boolean_labels = build_labels(labels_csv)
-
-    X = filenames
-    Y = boolean_labels
-    if num_images is not None and len(X) > num_images:
-        X = X[:num_images]
-        Y = Y[:num_images]
-
-    _, X_val, _, Y_val = train_test_split(
-        X,
-        Y,
-        test_size=0.2,
-        random_state=42,
-    )
-
-    val_data = create_data_batches(X_val, Y_val, valid_data=True)
-    return val_data, unique_breeds
+def prepare_validation_dataset(num_images=None, data_dir=DATA_DIR):
+    breeds, (_, paths, _, labels) = load_split(Path(data_dir), num_images)
+    return create_data_batches(paths, labels, valid_data=True), breeds
 
 
 def evaluate_predictions(
@@ -152,25 +54,34 @@ def evaluate_predictions(
     y_true = np.asarray(y_true)
     y_pred = np.asarray(y_pred)
 
+    class_count = len(target_names) if target_names is not None else None
+    if y_prob is not None:
+        y_prob = np.asarray(y_prob)
+        if y_prob.ndim != 2 or (class_count is not None and y_prob.shape[1] != class_count):
+            raise ValueError("The prediction columns must match the breed labels.")
+        class_count = y_prob.shape[1]
+    classes = np.arange(class_count) if class_count is not None else None
+
     metrics: Dict[str, Any] = {
         "accuracy": accuracy_score(y_true, y_pred),
-        "precision_macro": precision_score(y_true, y_pred, average="macro", zero_division=0),
-        "precision_weighted": precision_score(y_true, y_pred, average="weighted", zero_division=0),
-        "recall_macro": recall_score(y_true, y_pred, average="macro", zero_division=0),
-        "recall_weighted": recall_score(y_true, y_pred, average="weighted", zero_division=0),
-        "f1_macro": f1_score(y_true, y_pred, average="macro", zero_division=0),
-        "f1_weighted": f1_score(y_true, y_pred, average="weighted", zero_division=0),
-        "confusion_matrix": confusion_matrix(y_true, y_pred),
+        "precision_macro": precision_score(y_true, y_pred, labels=classes, average="macro", zero_division=0),
+        "precision_weighted": precision_score(y_true, y_pred, labels=classes, average="weighted", zero_division=0),
+        "recall_macro": recall_score(y_true, y_pred, labels=classes, average="macro", zero_division=0),
+        "recall_weighted": recall_score(y_true, y_pred, labels=classes, average="weighted", zero_division=0),
+        "f1_macro": f1_score(y_true, y_pred, labels=classes, average="macro", zero_division=0),
+        "f1_weighted": f1_score(y_true, y_pred, labels=classes, average="weighted", zero_division=0),
+        "confusion_matrix": confusion_matrix(y_true, y_pred, labels=classes),
     }
 
     if y_prob is not None:
-        metrics["log_loss"] = log_loss(y_true, np.asarray(y_prob))
+        metrics["log_loss"] = log_loss(y_true, y_prob, labels=classes)
 
     if target_names is not None:
         metrics["classification_report"] = classification_report(
             y_true,
             y_pred,
             target_names=list(target_names),
+            labels=classes,
             zero_division=0,
         )
 
@@ -187,6 +98,10 @@ def print_evaluation_metrics(
 
     metrics = evaluate_predictions(y_true, y_pred, y_prob=y_prob, target_names=target_names)
 
+    print_summary(metrics)
+
+
+def print_summary(metrics: Dict[str, Any]) -> None:
     print(f"Accuracy: {metrics['accuracy']:.4f}")
     print(f"Precision (macro): {metrics['precision_macro']:.4f}")
     print(f"Precision (weighted): {metrics['precision_weighted']:.4f}")
@@ -216,7 +131,8 @@ def plot_confusion_matrix(
     from sklearn.metrics import ConfusionMatrixDisplay
 
     labels = list(target_names) if target_names is not None else None
-    cm = confusion_matrix(y_true, y_pred, normalize="true" if normalize else None)
+    classes = np.arange(len(labels)) if labels is not None else None
+    cm = confusion_matrix(y_true, y_pred, labels=classes, normalize="true" if normalize else None)
 
     fig, ax = plt.subplots(figsize=(12, 12))
     display = ConfusionMatrixDisplay(confusion_matrix=cm, display_labels=labels)
@@ -231,6 +147,7 @@ def evaluate_model_on_dataset(
     model: tf.keras.Model,
     dataset: tf.data.Dataset,
     target_names: Optional[np.ndarray] = None,
+    plot: bool = False,
 ) -> Dict[str, Any]:
     """Evaluate a Keras model directly on a TensorFlow dataset."""
 
@@ -238,7 +155,7 @@ def evaluate_model_on_dataset(
     y_prob_batches = []
 
     for images, labels in dataset:
-        batch_probs = model.predict(images, verbose=0)
+        batch_probs = model(images, training=False).numpy()
         y_prob_batches.append(batch_probs)
         y_true_batches.append(labels.numpy())
 
@@ -249,19 +166,36 @@ def evaluate_model_on_dataset(
     y_pred = np.argmax(y_prob, axis=1)
 
     metrics = evaluate_predictions(y_true, y_pred, y_prob=y_prob, target_names=target_names)
-    print_evaluation_metrics(y_true, y_pred, y_prob=y_prob, target_names=target_names)
-    plot_confusion_matrix(y_true, y_pred, target_names=target_names)
+    print_summary(metrics)
+    if plot:
+        plot_confusion_matrix(y_true, y_pred, target_names=target_names)
     return metrics
 
 
 def main() -> None:
     """Load the saved model and evaluate it on the validation dataset."""
 
-    model = load_keras_model()
-    dataset, unique_breeds = prepare_validation_dataset()
-    metrics = evaluate_model_on_dataset(model, dataset, target_names=unique_breeds)
-
-    print("\nSummary keys:", sorted(metrics.keys()))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--data-dir", type=Path, default=DATA_DIR)
+    parser.add_argument("--model-dir", type=Path, default=ROOT)
+    parser.add_argument("--num-images", type=int, help="Match the limit used during training.")
+    parser.add_argument("--plot", action="store_true", help="Open a confusion matrix plot.")
+    args = parser.parse_args()
+    model_file = args.model_dir / MODEL_PATH.name
+    labels_file = args.model_dir / LABELS_PATH.name
+    if not model_file.is_file() or not labels_file.is_file():
+        parser.exit(2, "Train a model with main.py or supply its directory with --model-dir.\n")
+    try:
+        dataset, breeds = prepare_validation_dataset(args.num_images, args.data_dir)
+        labels = read_breed_labels(labels_file)
+        if labels != breeds.tolist():
+            raise ValueError("Saved labels do not match the dataset's breed order.")
+        model = load_trained_model(model_file)
+        if model.output_shape[-1] != len(labels):
+            raise ValueError("Model output count does not match the saved labels.")
+    except ValueError as exc:
+        parser.exit(2, f"{exc}\n")
+    evaluate_model_on_dataset(model, dataset, target_names=breeds, plot=args.plot)
 
 
 if __name__ == "__main__":

@@ -1,135 +1,79 @@
-# Dog Breed Classification using Neural Network
+# Houndbook · Dog breed classifier
 
-End-to-end multi-class dog breed classification using TensorFlow, TensorFlow Hub, and Streamlit.
+Houndbook takes a dog photo and returns five ranked breed matches. A sample photo and a 4.7 MiB pretrained model ship with the repository, so you can try the Streamlit app immediately after installing its dependencies. Predictions run on the machine hosting the app.
 
-This project includes:
-- A training pipeline for the Kaggle Dog Breed Identification dataset
-- A validation/evaluation script with classification metrics and confusion matrix
-- A polished Streamlit web app for image-based breed prediction
+![Houndbook showing a golden retriever photograph beside its ranked breed matches](docs/app-preview.jpg)
 
-## Project Structure
+## Run locally
 
-- `main.py`: Trains the model and saves artifacts (`dog_breed_model.keras`, `dog_breeds.npy`)
-- `evaluation_metrics.py`: Loads the saved model and computes evaluation metrics
-- `app.py`: Streamlit UI for interactive dog breed prediction
-- `dog_vision (1).ipynb`: Original notebook version of the workflow
+Use **Python 3.11**. From the repository root, create and activate a virtual environment.
 
-## Project Internal Working
+```bash
+python3.11 -m venv .venv
+source .venv/bin/activate
+```
 
-This project works in 3 connected stages: training, evaluation, and interactive inference.
+On Windows PowerShell, use `py -3.11 -m venv .venv` and `.\.venv\Scripts\Activate.ps1`. Then run the same commands on either platform.
 
-1. Data Ingestion and Label Encoding
-- `labels.csv` is read to get image IDs and breed names.
-- Image IDs are mapped to image paths in `dog-breed-identification/train`.
-- Breed strings are converted into one-hot label vectors using the sorted unique breed list.
+```bash
+python -m pip install -r requirements.txt
+python -m streamlit run app.py
+```
 
-2. Image Preprocessing Pipeline
-- Each image is read as JPEG, decoded into 3 channels (RGB), normalized to float values in `[0, 1]`, and resized to `224x224`.
-- TensorFlow `tf.data` pipelines create shuffled training batches and non-shuffled validation/test batches.
+Open the local URL printed by Streamlit. Upload a JPEG or PNG of one dog, up to 12 MB and 24 megapixels. Matching starts automatically. Removing the upload restores the sample.
 
-3. Model Architecture and Training
-- The classifier uses a TensorFlow Hub MobileNetV2 feature extractor inside a `tf.keras.Sequential` model.
-- A final Dense softmax layer maps extracted features to the total number of breeds.
-- The model is trained with categorical cross-entropy loss, Adam optimizer, and accuracy metric.
-- Early stopping monitors validation accuracy and restores best weights.
+## What the scores mean
 
-4. Artifact Saving
-- After training, two artifacts are saved in project root:
-    - `dog_breed_model.keras`: full trained model
-    - `dog_breeds.npy`: ordered breed names used for decoding predictions
+The built-in SqueezeNet 1.1 model scores 1,000 ImageNet classes. Houndbook displays its five highest-scoring domestic dog labels from a set of 118. Each percentage retains its share of the original 1,000-class distribution. The app flags photos whose highest-scoring class falls outside the dog labels. Scores indicate visual similarity and cannot establish a dog's ancestry.
 
-5. Evaluation Flow
-- The saved model is reloaded with TensorFlow Hub custom objects.
-- Validation data is rebuilt with the same preprocessing logic to keep train/eval consistency.
-- Predictions are converted from probabilities to class indices using `argmax`.
-- Metrics include accuracy, precision, recall, F1 (macro and weighted), log loss, classification report, and confusion matrix.
+The optional MobileNetV2 classifier learns the labels in your Kaggle training data. A full training run covers the competition's 120 breeds. Its percentages use that model's breed classes, so the two models can give different scores for the same photograph.
 
-6. Streamlit Inference Flow
-- The app loads `dog_breed_model.keras` and `dog_breeds.npy` once and caches them.
-- User uploads an image (`jpg/jpeg/png`), which is resized and normalized to match model input format.
-- The model outputs class probabilities; top-5 classes are selected and shown with confidence bars.
+## Train your own model
 
-7. Why Consistency Matters
-- Training, evaluation, and app inference all use the same image size (`224`) and normalization strategy.
-- This prevents preprocessing mismatch and helps keep real-world app predictions aligned with validation behavior.
-
-## Dataset
-
-The scripts expect this folder layout:
+Download and extract the labeled training photos and CSV from the [Kaggle Dog Breed Identification competition](https://www.kaggle.com/competitions/dog-breed-identification/data).
 
 ```text
 dog-breed-identification/
-├── labels.csv
+├── labels.csv          # columns: id, breed
 └── train/
-    ├── 000bec180eb18c7604dcecc8fe0dba07.jpg
-    ├── ...
+    └── <id>.jpg
 ```
 
-Place `dog-breed-identification` in the project root (same directory as `main.py`).
-
-## Environment Setup
-
-Create and activate your Python environment, then install dependencies:
+Place this folder in the repository root or pass its path with `--data-dir`. Install the training dependencies in the same Python 3.11 environment.
 
 ```bash
-pip install tensorflow tensorflow-hub numpy pandas scikit-learn matplotlib pillow streamlit
+python -m pip install -r requirements-training.txt
+python main.py
+python evaluation_metrics.py
 ```
 
-If you are using the local `.tf-venv` shown in the code comments, use:
+Training downloads the ImageNet MobileNetV2 backbone on first use, freezes its feature extractor, and fits a softmax layer. The pipeline resizes images to 224 × 224 and uses a seeded 80/20 training and validation split. Early stopping monitors validation accuracy. TensorBoard logs go in `logs/`.
+
+Training writes `dog_breed_model.keras` and `dog_breeds.npy` in the repository root by default. The app selects the local model when both files are present. Open **Model settings** to switch back to SqueezeNet. Load only local artifacts you trust. Earlier TensorFlow Hub exports may require the Hub module cache or a network connection, and older NumPy label files use pickle.
+
+For a shorter experiment in a separate directory, use the same CSV and image limit for training and evaluation so the validation photos match.
 
 ```bash
-prime-run .tf-venv/bin/pip install tensorflow tensorflow-hub numpy pandas scikit-learn matplotlib pillow streamlit
+python main.py --epochs 2 --num-images 1000 --output-dir models/experiment
+python evaluation_metrics.py --num-images 1000 --model-dir models/experiment
 ```
 
-## Train the Model
+Evaluation prints accuracy, macro and weighted precision, recall and F1, log loss, and a per-breed report. Add `--plot` to open the confusion matrix. To use an experiment in the app, place its two exported files together in the repository root.
 
-Run:
+## Development
 
 ```bash
-prime-run .tf-venv/bin/python main.py
+python -m unittest discover -s tests -v
 ```
 
-Outputs generated in the project root:
-- `dog_breed_model.keras`
-- `dog_breeds.npy`
+The app tests exercise inference with the bundled model, image validation and the initial Streamlit screen. Installing the training requirements also enables tests for the dataset split and evaluation with missing validation classes. GitHub Actions runs both dependency configurations on pushes and pull requests.
 
-## Evaluate the Model
+| File | Purpose |
+| --- | --- |
+| `app.py`, `style.css` | Streamlit interface and responsive layout |
+| `classifier.py` | Image decoding, model loading and ranked predictions |
+| `training_data.py`, `main.py` | Kaggle input pipeline and MobileNetV2 training |
+| `evaluation_metrics.py` | Validation metrics and optional confusion matrix |
+| `dog_vision (1).ipynb` | Original exploratory TensorFlow Hub notebook |
 
-Run:
-
-```bash
-prime-run .tf-venv/bin/python evaluation_metrics.py
-```
-
-This prints:
-- Accuracy
-- Precision (macro/weighted)
-- Recall (macro/weighted)
-- F1 score (macro/weighted)
-- Log loss
-- Classification report
-- Confusion matrix plot
-
-## Run the Streamlit App
-
-After training, launch:
-
-```bash
-prime-run .tf-venv/bin/streamlit run app.py
-```
-
-Open the displayed local URL in your browser, upload a dog image, and view top-5 breed predictions with confidence scores.
-
-## Notes
-
-- `app.py` expects both `dog_breed_model.keras` and `dog_breeds.npy` to exist. If they are missing, train first with `main.py`.
-- Default image size is `224x224`.
-- `main.py` uses a TensorFlow Hub MobileNetV2 classifier backbone.
-- To run faster experiments, set `NUM_IMAGES` in `main.py` to a smaller integer.
-
-## Future Improvements
-
-- Add a `requirements.txt` file for reproducible installs
-- Add model checkpointing and resume support
-- Add top-k accuracy and per-class metrics export
-- Add Docker support for deployment
+The dataset, virtual environments, credentials, logs and locally trained weights are excluded from Git. The bundled inference model, sample photograph and font have their own [sources and license notices](assets/ATTRIBUTION.md).

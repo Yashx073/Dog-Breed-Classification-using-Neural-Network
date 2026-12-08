@@ -96,3 +96,9 @@ htmlcov/
 *.tmp
 *.bak
 .cache
+
+# Local credentials and Streamlit secrets
+kaggle.json
+.streamlit/secrets.toml
+.env.*
+!.env.example

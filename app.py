@@ -1,382 +1,130 @@
-"""Streamlit app for Dog Breed Classification.
+"""Run the local photo lab with `streamlit run app.py`."""
 
-Run with:
-    prime-run .tf-venv/bin/streamlit run app.py
+from __future__ import annotations
 
-Make sure you've trained and saved the model first by running:
-    prime-run .tf-venv/bin/python main.py
-"""
+import hashlib
+import logging
+from html import escape
 
-import os
-from typing import Tuple
-
-import numpy as np
 import streamlit as st
-import tensorflow as tf
-import tensorflow_hub as hub
-from PIL import Image
 
-# Suppress TensorFlow and TensorFlow Hub logging
-os.environ["TF_CPP_MIN_LOG_LEVEL"] = "3"
-tf.get_logger().setLevel("ERROR")
+from classifier import (
+    LABELS_PATH, MODEL_PATH, ROOT, SAMPLE, BuiltInClassifier, Prediction,
+    TrainedClassifier, read_photo,
+)
 
-
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-MODEL_PATH = os.path.join(BASE_DIR, "dog_breed_model.keras")
-BREEDS_PATH = os.path.join(BASE_DIR, "dog_breeds.npy")
-IMG_SIZE = 224
+LOG = logging.getLogger(__name__)
+BUILTIN = "Built-in · SqueezeNet"
+TRAINED = "Locally trained · MobileNetV2"
 
 
-@st.cache_resource(show_spinner=True)
-def load_model_and_labels() -> Tuple[tf.keras.Model, np.ndarray]:
-    if not os.path.exists(MODEL_PATH):
-        raise FileNotFoundError(
-            f"Model file not found at {MODEL_PATH}. Train and save the model by running main.py first."
-        )
-    if not os.path.exists(BREEDS_PATH):
-        raise FileNotFoundError(
-            f"Breed label file not found at {BREEDS_PATH}. Train and save the model by running main.py first."
-        )
-
-    model = tf.keras.models.load_model(
-        MODEL_PATH,
-        custom_objects={"KerasLayer": hub.KerasLayer},
-    )
-    breeds = np.load(BREEDS_PATH, allow_pickle=True)
-    return model, breeds
+@st.cache_resource(show_spinner=False, max_entries=3)
+def load_classifier(choice: str, version: tuple):
+    return TrainedClassifier() if choice == TRAINED else BuiltInClassifier()
 
 
-def preprocess_image(image: Image.Image) -> tf.Tensor:
-    image = image.convert("RGB")
-    image = image.resize((IMG_SIZE, IMG_SIZE))
-    img_array = np.array(image).astype("float32") / 255.0
-    return tf.expand_dims(img_array, axis=0)  # shape (1, H, W, 3)
+def score_text(score: float) -> str:
+    return "<0.1%" if 0 < score < 0.001 else f"{score:.1%}"
+
+
+def display_name(label: str) -> str:
+    return escape(label[:1].upper() + label[1:])
+
+
+def show_prediction(result: Prediction, model) -> None:
+    breed, score = result.matches[0]
+    if not result.dog_is_top_class:
+        st.warning("The model’s strongest match is outside its dog breeds. Try a closer photo of one dog.")
+    category = "Closest breed" if not result.dog_is_top_class else "Top breed match"
+    st.html(f"""
+        <section class="winner">
+          <div class="eyebrow"><span class="spark">✦</span> {category}</div>
+          <h2>{display_name(breed)}</h2>
+          <div class="winner-score">{escape(score_text(score))} <span>model score</span></div>
+        </section>
+    """)
+    rows = []
+    for rank, (label, value) in enumerate(result.matches[1:], 2):
+        rows.append(f"""
+            <li><span class="rank">{rank:02}</span>
+            <div class="match"><div class="match-line"><span>{display_name(label)}</span>
+            <span class="percent">{escape(score_text(value))}</span></div>
+            <div class="track"><i style="width:{value * 100:.4f}%"></i></div></div></li>
+        """)
+    if rows:
+        st.html('<h3 class="subheading">Other matches</h3><ol class="matches" start="2">'
+                + "".join(rows) + "</ol>")
+    st.caption(f"{model.name}  ·  {len(model.labels)} breed labels")
 
 
 def main() -> None:
-    # Page configuration
-    st.set_page_config(
-        page_title="Dog Breed Classifier",
-        page_icon="🐶",
-        layout="wide",
-        initial_sidebar_state="collapsed",
-    )
+    st.set_page_config(page_title="Houndbook · Breed identifier", page_icon="🐾", layout="wide")
+    st.html(f"<style>{(ROOT / 'style.css').read_text(encoding='utf-8')}</style>")
+    has_pair = MODEL_PATH.is_file() and LABELS_PATH.is_file()
+    brand, settings = st.columns([3, 1], vertical_alignment="center")
+    with brand:
+        st.html("""
+            <div class="brand"><span class="brand-icon" aria-hidden="true">
+            <i></i><i></i><i></i><i></i><b></b></span>Houndbook</div>
+        """)
+    with settings, st.container(horizontal_alignment="right"):
+        with st.popover("Model settings", icon=":material/tune:"):
+            choice = st.radio("Prediction model", [TRAINED, BUILTIN] if has_pair else [BUILTIN])
+            if has_pair:
+                st.caption("Your local model and labels are available.")
+            elif MODEL_PATH.exists() or LABELS_PATH.exists():
+                st.warning("The local model needs both dog_breed_model.keras and dog_breeds.npy.")
+            else:
+                st.caption("Run the training workflow to add your own MobileNetV2 model.")
+            st.caption("The built-in model scores 1,000 ImageNet classes. The results show its highest-scoring dog breeds.")
+    st.html("""
+        <header class="intro"><h1>Breed identifier<span>.</span></h1>
+        <p>Explore a sample or upload a dog photo to find its closest breed matches.</p></header>
+    """)
+    photo_col, match_col = st.columns([1.14, 1], gap="medium")
+    with photo_col, st.container(border=True, key="photo_card"):
+        st.html('<h2 class="card-title"><span class="viewfinder" aria-hidden="true"></span> Photo input</h2>')
+        upload = st.file_uploader("Upload a photo", type=["jpg", "jpeg", "png"],
+                                  label_visibility="collapsed")
+        data = upload.getvalue() if upload is not None else SAMPLE.read_bytes()
+        try:
+            photo, kind = read_photo(data)
+        except ValueError as exc:
+            st.error(str(exc))
+            with match_col:
+                st.info("Choose a readable photo to see breed matches.")
+            return
+        preview = photo.copy()
+        preview.thumbnail((1100, 760))
+        st.image(preview, width=1100, output_format="JPEG")
+        name = escape(upload.name) if upload is not None else "Sample photograph"
+        st.html(f'<div class="photo-meta"><strong>{name}</strong>'
+                f'<span>{kind} &nbsp;·&nbsp; {photo.width} × {photo.height}</span></div>')
 
-    # Enhanced custom CSS styling
-    st.markdown(
-        """
-        <style>
-        * {
-            margin: 0;
-            padding: 0;
-        }
+    with match_col, st.container(border=True, key="result_card"):
+        st.html('<h2 class="card-title"><span class="pulse" aria-hidden="true"></span> Breed analysis</h2>')
+        try:
+            version = tuple(p.stat().st_mtime_ns for p in (MODEL_PATH, LABELS_PATH)) if choice == TRAINED else ()
+            cache_key = (choice, version, hashlib.sha256(data).digest())
+            with st.spinner("Identifying breeds…"):
+                model = load_classifier(choice, version)
+                if st.session_state.get("photo_key") != cache_key:
+                    st.session_state.matches = model.predict(photo)
+                    st.session_state.photo_key = cache_key
+            show_prediction(st.session_state.matches, model)
+        except Exception:
+            LOG.exception("Breed analysis failed for %s", choice)
+            hint = ("Install requirements-training.txt and check that your saved files belong together. "
+                    "You can also select the built-in model in Model settings."
+                    if choice == TRAINED else "Check that the bundled ONNX model and labels are present in assets/.")
+            st.error(f"Could not run this model. {hint}")
 
-        body {
-            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-        }
-
-        .main {
-            background: linear-gradient(135deg, #f5f7fa 0%, #c3cfe2 100%);
-            min-height: 100vh;
-            padding-top: 2rem !important;
-        }
-
-        /* Header Styling */
-        .header-container {
-            text-align: center;
-            margin-bottom: 3rem;
-            animation: fadeIn 0.8s ease-in;
-        }
-
-        .header-title {
-            font-size: 3.5rem;
-            font-weight: 800;
-            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-            -webkit-background-clip: text;
-            -webkit-text-fill-color: transparent;
-            background-clip: text;
-            margin-bottom: 0.5rem;
-            animation: slideDown 0.8s ease-out;
-        }
-
-        .header-subtitle {
-            font-size: 1.25rem;
-            color: #555;
-            font-weight: 500;
-            animation: fadeIn 1s ease-in;
-        }
-
-        /* Upload Container */
-        .upload-container {
-            background: white;
-            border-radius: 20px;
-            padding: 2rem;
-            box-shadow: 0 10px 40px rgba(0, 0, 0, 0.1);
-            margin-bottom: 2rem;
-            border: 2px dashed #667eea;
-            transition: all 0.3s ease;
-        }
-
-        .upload-container:hover {
-            border-color: #764ba2;
-            box-shadow: 0 15px 50px rgba(102, 126, 234, 0.2);
-        }
-
-        /* Image Container */
-        .image-card {
-            background: white;
-            border-radius: 15px;
-            padding: 1.5rem;
-            box-shadow: 0 8px 25px rgba(0, 0, 0, 0.08);
-            transition: transform 0.3s ease, box-shadow 0.3s ease;
-        }
-
-        .image-card:hover {
-            transform: translateY(-5px);
-            box-shadow: 0 12px 35px rgba(0, 0, 0, 0.15);
-        }
-
-        /* Button Styling */
-        .stButton > button {
-            width: 100%;
-            padding: 0.75rem 1.5rem;
-            font-size: 1.1rem;
-            font-weight: 600;
-            border: none;
-            border-radius: 10px;
-            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-            color: white;
-            cursor: pointer;
-            transition: all 0.3s ease;
-            box-shadow: 0 4px 15px rgba(102, 126, 234, 0.4);
-        }
-
-        .stButton > button:hover {
-            transform: translateY(-2px);
-            box-shadow: 0 6px 25px rgba(102, 126, 234, 0.6);
-        }
-
-        .stButton > button:active {
-            transform: translateY(0);
-        }
-
-        /* Prediction Cards */
-        .prediction-container {
-            background: white;
-            border-radius: 15px;
-            padding: 2rem;
-            box-shadow: 0 8px 25px rgba(0, 0, 0, 0.08);
-            margin-top: 2rem;
-        }
-
-        .predictions-title {
-            font-size: 2rem;
-            font-weight: 700;
-            color: #333;
-            margin-bottom: 1.5rem;
-            text-align: center;
-        }
-
-        .prediction-card {
-            background: linear-gradient(135deg, #667eea15 0%, #764ba215 100%);
-            border-radius: 12px;
-            padding: 1.5rem;
-            margin: 1rem 0;
-            border-left: 5px solid;
-            border-image: linear-gradient(135deg, #667eea 0%, #764ba2 100%) 1;
-            transition: all 0.3s ease;
-            position: relative;
-            overflow: hidden;
-        }
-
-        .prediction-card::before {
-            content: '';
-            position: absolute;
-            top: 0;
-            left: -100%;
-            width: 100%;
-            height: 100%;
-            background: linear-gradient(90deg, transparent, rgba(255,255,255,0.3), transparent);
-            transition: left 0.5s;
-        }
-
-        .prediction-card:hover::before {
-            left: 100%;
-        }
-
-        .prediction-card:hover {
-            transform: translateX(5px);
-            box-shadow: 0 8px 20px rgba(102, 126, 234, 0.2);
-        }
-
-        .rank-badge {
-            display: inline-block;
-            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-            color: white;
-            padding: 0.3rem 0.8rem;
-            border-radius: 20px;
-            font-weight: 700;
-            font-size: 0.85rem;
-            margin-right: 0.5rem;
-        }
-
-        .breed-name {
-            font-size: 1.4rem;
-            font-weight: 700;
-            color: #333;
-            margin-bottom: 0.5rem;
-        }
-
-        .breed-score {
-            font-size: 0.95rem;
-            color: #666;
-            font-weight: 500;
-        }
-
-        /* Image Details */
-        .details-box {
-            background: linear-gradient(135deg, #667eea15 0%, #764ba215 100%);
-            border-radius: 12px;
-            padding: 1.5rem;
-            border-left: 4px solid #667eea;
-        }
-
-        .details-title {
-            font-size: 1.1rem;
-            font-weight: 700;
-            color: #333;
-            margin-bottom: 1rem;
-        }
-
-        .details-item {
-            font-size: 0.95rem;
-            color: #555;
-            margin: 0.5rem 0;
-        }
-
-        /* Progress Bar Enhancement */
-        .stProgress > div > div > div {
-            background: linear-gradient(90deg, #667eea 0%, #764ba2 100%);
-        }
-
-        /* Animations */
-        @keyframes fadeIn {
-            from { opacity: 0; }
-            to { opacity: 1; }
-        }
-
-        @keyframes slideDown {
-            from { 
-                opacity: 0;
-                transform: translateY(-20px);
-            }
-            to { 
-                opacity: 1;
-                transform: translateY(0);
-            }
-        }
-
-        /* File uploader styling */
-        .uploadedFile {
-            border-radius: 10px;
-            box-shadow: 0 4px 12px rgba(0, 0, 0, 0.1);
-        }
-        </style>
-        """,
-        unsafe_allow_html=True,
-    )
-
-    # Header
-    st.markdown(
-        "<div class='header-container'><div class='header-title'>🐶 Dog Breed Classifier</div><div class='header-subtitle'>Identify your dog's breed with AI-powered precision</div></div>",
-        unsafe_allow_html=True,
-    )
-
-    model = None
-    breeds = None
-    load_error = None
-    try:
-        model, breeds = load_model_and_labels()
-    except Exception as e:  # noqa: BLE001
-        load_error = str(e)
-
-    if load_error:
-        st.error(load_error)
-        st.stop()
-
-    # Upload section
-    st.markdown(
-        "<p style='text-align: center; font-size: 1.1rem; color: #333; margin-bottom: 1.5rem; margin-top: 1rem;'><strong>Upload a Dog Image</strong></p>",
-        unsafe_allow_html=True,
-    )
-    uploaded_file = st.file_uploader(
-        "Choose an image (JPG, JPEG, or PNG)", 
-        type=["jpg", "jpeg", "png"], 
-        label_visibility="collapsed"
-    )
-
-    if uploaded_file is not None:
-        col1, col2 = st.columns([1.3, 1])
-
-        with col1:
-            st.markdown("<div class='image-card'>", unsafe_allow_html=True)
-            image = Image.open(uploaded_file)
-            st.image(image, caption="📸 Your uploaded image", use_container_width=True)
-            st.markdown("</div>", unsafe_allow_html=True)
-
-        with col2:
-            st.markdown("<div class='details-box'>", unsafe_allow_html=True)
-            st.markdown("<div class='details-title'>📋 Image Information</div>", unsafe_allow_html=True)
-            st.markdown(f"<div class='details-item'><strong>Resolution:</strong> {image.size[0]} × {image.size[1]} px</div>", unsafe_allow_html=True)
-            st.markdown(f"<div class='details-item'><strong>Format:</strong> {image.format or 'Unknown'}</div>", unsafe_allow_html=True)
-            st.markdown("<div class='details-item'><strong>Mode:</strong> RGB</div>", unsafe_allow_html=True)
-            st.markdown("</div>", unsafe_allow_html=True)
-
-        col_left, col_center, col_right = st.columns([1, 2, 1])
-        
-        with col_center:
-            if st.button("✨ Analyze Breed Now ✨", use_container_width=True):
-                with st.spinner("🔍 Analyzing your image..."):
-                    input_tensor = preprocess_image(image)
-                    preds = model.predict(input_tensor, verbose=0)[0]  # shape (num_classes,)
-
-                    # Top 5 predictions
-                    top_k = 5
-                    top_indices = preds.argsort()[::-1][:top_k]
-                    top_breeds = breeds[top_indices]
-                    top_scores = preds[top_indices]
-
-                st.markdown("<div class='prediction-container'>", unsafe_allow_html=True)
-                st.markdown("<div class='predictions-title'>🎯 Top Breed Predictions</div>", unsafe_allow_html=True)
-
-                for i, (breed, score) in enumerate(zip(top_breeds, top_scores), 1):
-                    col_pred_name, col_pred_score = st.columns([2, 1])
-                    
-                    with col_pred_name:
-                        st.markdown(
-                            f"<div class='prediction-card'><div><span class='rank-badge'>#{i}</span><span class='breed-name'>{breed}</span></div><div class='breed-score'>Confidence: <strong>{score*100:.1f}%</strong></div></div>",
-                            unsafe_allow_html=True,
-                        )
-                    
-                    with col_pred_score:
-                        st.progress(float(score), text=f"{score*100:.0f}%")
-                
-                st.markdown("</div>", unsafe_allow_html=True)
-    else:
-        st.markdown("")
-        st.markdown("")
-        col1, col2, col3 = st.columns([1, 2, 1])
-        with col2:
-            st.markdown(
-                """
-                <div style='text-align: center; padding: 2rem; background: white; border-radius: 15px; box-shadow: 0 8px 25px rgba(0, 0, 0, 0.08);'>
-                <p style='font-size: 3rem; margin: 0;'>🐕</p>
-                <p style='font-size: 1.3rem; color: #333; margin: 1rem 0; font-weight: 600;'>Ready to discover your dog's breed?</p>
-                <p style='color: #666; margin: 0;'>Upload a clear image of a dog to get started</p>
-                </div>
-                """,
-                unsafe_allow_html=True,
-            )
+    with st.expander("How to read the results", icon=":material/info:"):
+        st.write("Each score is the model’s estimate for a label. Similar-looking breeds and mixed-breed dogs can produce several close matches. The scores cannot establish ancestry.")
+        st.write("Use a sharp, well-lit photo with one dog near the center. Removing an upload returns to the sample photograph.")
+        st.caption("Sample photograph by Dirk Vorderstraße, resized for this app. "
+                   "[Wikimedia Commons](https://commons.wikimedia.org/wiki/File:Golden_Retriever_Carlos_(10581910556).jpg) · "
+                   "[CC BY 2.0](https://creativecommons.org/licenses/by/2.0/)")
 
 
 if __name__ == "__main__":
