@@ -2,7 +2,17 @@
 
 Houndbook takes a dog photo and returns five ranked breed matches. A sample photo and a 4.7 MiB pretrained model ship with the repository, so you can try the Streamlit app immediately after installing its dependencies. Predictions run on the machine hosting the app.
 
-![Houndbook showing a golden retriever photograph beside its ranked breed matches](docs/app-preview.jpg)
+## UI screenshots
+
+On desktop, the photo appears beside its five highest-scoring breed matches.
+
+![Desktop classifier showing a golden retriever photo and five breed matches](docs/app-preview.jpg)
+
+On a phone, scroll below the uploaded photo to see the ranked results.
+
+| Mobile upload | Mobile results |
+| --- | --- |
+| ![Mobile upload screen with a selected golden retriever photo](docs/mobile-upload.jpg) | ![Mobile breed analysis showing the golden retriever match, four alternatives and their scores](docs/mobile-results.jpg) |
 
 ## Run locally
 
